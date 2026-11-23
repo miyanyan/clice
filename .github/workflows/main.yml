@@ -188,6 +188,16 @@ jobs:
     with:
       release_tag: ${{ github.ref_name }}
 
+  release-conda:
+    needs: release-clice
+    if: github.repository == 'clice-io/clice'
+    uses: ./.github/workflows/conda.yml
+    with:
+      tag: ${{ github.ref_name }}
+      publish: true
+    secrets:
+      UPLOAD_CONDA: ${{ secrets.UPLOAD_CONDA }}
+
   release-vscode:
     permissions:
       contents: write

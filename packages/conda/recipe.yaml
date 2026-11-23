@@ -1,0 +1,49 @@
+context:
+  version: ${{ env.get("CLICE_VERSION") }}
+  build_number: ${{ env.get("CLICE_BUILD_NUMBER") }}
+
+package:
+  name: clice
+  version: ${{ version }}
+
+# The workflow unpacks the verified release archive here.
+source:
+  path: ${{ env.get("CLICE_ARCHIVE_ROOT") }}
+  use_gitignore: false
+
+build:
+  number: ${{ build_number }}
+  string: ${{ target_platform | replace("-", "_") }}_${{ build_number }}
+  script:
+    - mkdir -p "$PREFIX/opt/clice"
+    - cp -a . "$PREFIX/opt/clice/"
+    - |
+      if [[ "$target_platform" == win-* ]]; then
+        test -f "$PREFIX/opt/clice/bin/clice.exe"
+        for phase in activate deactivate; do
+          mkdir -p "$PREFIX/etc/conda/$phase.d"
+          for ext in bat ps1; do
+            cp "$RECIPE_DIR/$phase.$ext" "$PREFIX/etc/conda/$phase.d/clice.$ext"
+          done
+        done
+      else
+        test -x "$PREFIX/opt/clice/bin/clice"
+        mkdir -p "$PREFIX/bin"
+        ln -s ../opt/clice/bin/clice "$PREFIX/bin/clice"
+      fi
+  dynamic_linking:
+    binary_relocation: false
+    overlinking_behavior: ignore
+    overdepending_behavior: ignore
+  prefix_detection:
+    ignore: true
+
+requirements:
+  run:
+    - clang-format 23.*
+
+about:
+  license: Apache-2.0
+  license_file: LICENSE
+  homepage: https://github.com/clice-io/clice
+  summary: C++ development toolkit built on LLVM/Clang

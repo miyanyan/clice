@@ -1,0 +1,141 @@
+name: Conda packages
+on:
+  pull_request:
+    paths:
+      - packages/conda/**
+      - .github/workflows/conda.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable clice release to package (e.g. v1.0.0)
+        required: true
+        type: string
+      build:
+        description: Package build number
+        default: "0"
+        type: string
+      publish:
+        description: Publish after all installation tests pass
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      build:
+        default: "0"
+        type: string
+      publish:
+        default: false
+        type: boolean
+    secrets:
+      UPLOAD_CONDA:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { platform: linux-64, triple: x86_64-unknown-linux-gnu }
+          - { platform: linux-aarch64, triple: aarch64-unknown-linux-gnu }
+          - { platform: osx-64, triple: x86_64-apple-darwin }
+          - { platform: osx-arm64, triple: aarch64-apple-darwin }
+          - { platform: win-64, triple: x86_64-w64-mingw32 }
+          - { platform: win-arm64, triple: aarch64-w64-mingw32 }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch verified release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || 'v1.0.0' }}
+          TRIPLE: ${{ matrix.triple }}
+          BUILD: ${{ inputs.build || '0' }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$BUILD" =~ ^[0-9]+$ ]]
+          ext=tar.gz; [[ "$TRIPLE" != *mingw32 ]] || ext=zip
+          asset="clice-${TAG#v}.$TRIPLE.$ext"
+          gh release view "$TAG" -R clice-io/clice --json isDraft,isPrerelease,assets > release.json
+          digest=$(jq -er --arg name "$asset" 'select(.isDraft == false and .isPrerelease == false)
+            | .assets[] | select(.name == $name) | .digest | capture("^sha256:(?<hash>[0-9a-f]{64})$").hash' release.json)
+          gh release download "$TAG" -R clice-io/clice -p "$asset"
+          echo "$digest  $asset" | sha256sum -c
+          mkdir unpacked
+          if [[ "$ext" == zip ]]; then unzip -q "$asset" -d unpacked; else tar -xzf "$asset" -C unpacked; fi
+      - name: Package
+        env:
+          TAG: ${{ inputs.tag || 'v1.0.0' }}
+          CLICE_BUILD_NUMBER: ${{ inputs.build || '0' }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          curl -fsSL --retry 3 -o rattler-build https://github.com/prefix-dev/rattler-build/releases/download/v0.76.1/rattler-build-x86_64-unknown-linux-musl
+          echo '38359a75f4a880442432923d6e984d349bb4134d330edd712eb1cfb2fa80581a  rattler-build' | sha256sum -c
+          chmod +x rattler-build
+          export CLICE_VERSION="${TAG#v}" CLICE_ARCHIVE_ROOT="$PWD/unpacked/clice"
+          ./rattler-build build -r packages/conda/recipe.yaml --target-platform "$PLATFORM" --output-dir channel --test skip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conda-${{ matrix.platform }}
+          path: channel/${{ matrix.platform }}/
+
+  test:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { platform: linux-64, os: ubuntu-24.04 }
+          - { platform: linux-aarch64, os: ubuntu-24.04-arm }
+          - { platform: osx-64, os: macos-15-intel }
+          - { platform: osx-arm64, os: macos-15 }
+          - { platform: win-64, os: windows-latest }
+          - { platform: win-arm64, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: conda-${{ matrix.platform }}
+          path: channel/${{ matrix.platform }}
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          run-install: false
+      - name: Install and use the package
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TAG: ${{ inputs.tag || 'v1.0.0' }}
+        run: |
+          mkdir -p channel/noarch
+          echo '{"info":{"subdir":"noarch"},"packages":{},"packages.conda":{}}' > channel/noarch/repodata.json
+          url=$(python -c 'from pathlib import Path; print(Path("channel").resolve().as_uri())')
+          cat > pixi.toml <<EOF
+          [workspace]
+          name = "clice-smoke"
+          channels = ["$url", "conda-forge"]
+          platforms = ["$PLATFORM"]
+          [dependencies]
+          clice = "==${TAG#v}"
+          EOF
+          pixi run clice --version | grep -F "${TAG#v}"
+          echo 'int main(){return 0;}' > hello.cpp
+          pixi run clice format hello.cpp
+          grep -Fx 'int main() { return 0; }' hello.cpp
+          pixi run clice format hello.cpp --check
+
+  publish:
+    needs: test
+    if: inputs.publish && github.repository == 'clice-io/clice'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: conda-*
+          path: channel
+      - uses: clice-io/conda@main
+        with:
+          packages: channel/*/*.conda
+          token: ${{ secrets.UPLOAD_CONDA }}
